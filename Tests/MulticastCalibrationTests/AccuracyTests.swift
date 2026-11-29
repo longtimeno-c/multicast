@@ -205,6 +205,10 @@ struct RingAccuracyTests {
         let s = try #require(ring.timedRecording(fromHostNanos: 295_000_000, seconds: 0.01))
         #expect(s.samples == (295..<305).map { Float($0) })
         #expect(s.timing.overlapFrames == 10)
+        // A counter that starts again from zero (the device restarted) doesn't stop the recording.
+        ring.append((310..<400).map { Float($0) }, hostNanos: 310_000_000, sampleTime: 0)
+        let t = try #require(ring.timedRecording(fromHostNanos: 380_000_000, seconds: 0.01))
+        #expect(t.samples == (380..<390).map { Float($0) })
     }
 
     @Test func aLateStampIsLeftOutOfTheLine() throws {

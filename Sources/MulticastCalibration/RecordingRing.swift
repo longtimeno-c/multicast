@@ -61,7 +61,13 @@ public final class RecordingRing: @unchecked Sendable {
             var skip = 0
             if let sampleTime, sampleTime.isFinite {
                 if s.sampleOrigin == nil { s.sampleOrigin = sampleTime - Double(s.written) }
-                let expected = Int((sampleTime - s.sampleOrigin!).rounded())
+                var expected = Int((sampleTime - s.sampleOrigin!).rounded())
+                if expected < s.written - frames {
+                    // The counter went back further than one buffer could overlap (the device
+                    // restarted): count on from here.
+                    s.sampleOrigin = sampleTime - Double(s.written)
+                    expected = s.written
+                }
                 if expected > s.written {
                     let gap = expected - s.written
                     if gap > capacity {
