@@ -22,6 +22,8 @@ final class FakeMicrophone: CalibrationMicrophone, @unchecked Sendable {
     /// The most speakers ever audible in one recording (calibration must keep it to one).
     let mostAudibleAtOnce = Locked(0)
     let accessGate = Gate()
+    /// What a phone's microphone adds: how much its clock conversion wanders (seconds).
+    let clockScatter = Locked<Double?>(nil)
 
     init(session: FakeSession) { self.session = session }
 
@@ -60,8 +62,10 @@ final class FakeMicrophone: CalibrationMicrophone, @unchecked Sendable {
             return Float(v)
         }
         guard let analysis = DelayEstimator(signal: signal).analyze(samples, sampleRate: sampleRate) else { return nil }
-        return HeardSweep(arrivalHostNanos: analysis.arrival.map { fromHostNanos + UInt64($0.seconds * 1e9) },
-                          strength: analysis.strength, trace: analysis.trace, level: analysis.level)
+        var answer = HeardSweep(arrivalHostNanos: analysis.arrival.map { fromHostNanos + UInt64($0.seconds * 1e9) },
+                               strength: analysis.strength, trace: analysis.trace, level: analysis.level)
+        answer.clockScatterNanos = clockScatter.get().map { $0 * 1e9 }
+        return answer
     }
 }
 
@@ -132,6 +136,11 @@ struct CalibrationHubTests {
         try await Self.finished(rig)
         var status = try #require(rig.state.calibration)
         #expect(status.speakers[0].outcome == .aligned(lagMs: 0, trimMs: 0, reachedLimit: false, isReference: true))
+        // How sure: the sweeps agree to well under a millisecond, and the person is told so.
+        #expect(status.sweepsNeeded == 4)
+        let spread = try #require(status.speakers[0].spreadMs)
+        #expect(spread >= 0.1 && spread <= 0.5, "±\(spread) ms")
+        #expect(status.speakers[0].spreadNote(microphone: .hub) == String(format: "Measured to within \u{00B1}%.1f ms.", spread))
         #expect(Self.trim(rig, Fixtures.hallSonos) == 0)
         #expect(rig.speaker(Fixtures.hallSonos)?.tunedAt != nil && rig.speaker(Fixtures.mainBedroom)?.tunedAt == nil)
         // Only the speaker being tuned was heard; nobody is left muted.
@@ -275,6 +284,20 @@ struct CalibrationHubTests {
         #expect(abs(Self.trim(rig, Fixtures.mainBedroom) + 80) <= 1)
         #expect(Self.trim(rig, Fixtures.local()) == 0)
         #expect(!mic.isListening.get() && !phone.isListening.get() && phone.starts.get() == 2 && mic.starts.get() == 1)
+    }
+
+    @Test func aPhonesWanderingClockShowsInHowSureTheResultIs() async throws {
+        let (rig, mic) = Self.rig(delays: [Self.hall: 0.020])
+        mic.clockScatter.set(0.0024)
+        await rig.start()
+        try await Self.turnOn(rig, [Self.hall])
+        try await Self.tune(rig, Self.hall)
+        let entry = try #require(rig.state.calibration?.speakers.first)
+        #expect(entry.outcome.isAligned)
+        let spread = try #require(entry.spreadMs)
+        #expect(spread >= 2.4 && spread < 3, "±\(spread) ms")
+        let note = try #require(entry.spreadNote(microphone: .phone(name: "Sample iPhone")))
+        #expect(note.hasPrefix("Readings varied by \u{00B1}2.") && note.hasSuffix("holding the iPhone still."))
     }
 
     @Test func theSweepsAreReportedAsTheyAreHeard() async throws {

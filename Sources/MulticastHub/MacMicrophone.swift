@@ -29,6 +29,7 @@ public final class MacMicrophone: CalibrationMicrophone, @unchecked Sendable {
         var device: AudioObjectID
         var procID: AudioDeviceIOProcID
         var ring: RecordingRing
+        var inputLatencyNanos: Double
     }
 
     private let running = OSAllocatedUnfairLock<Running?>(uncheckedState: nil)
@@ -63,8 +64,9 @@ public final class MacMicrophone: CalibrationMicrophone, @unchecked Sendable {
             let channels = max(1, Int(list[0].mNumberChannels))
             let frames = Int(list[0].mDataByteSize) / (MemoryLayout<Float>.size * channels)
             let heard = HostClock.nanos(fromHostTicks: inputTime.pointee.mHostTime)
+            let sampleTime = inputTime.pointee.mFlags.contains(.sampleTimeValid) ? inputTime.pointee.mSampleTime : nil
             ring.append(data.assumingMemoryBound(to: Float.self), frames: frames, stride: channels,
-                        hostNanos: heard > latencyNanos ? heard - latencyNanos : 0)
+                        hostNanos: heard > latencyNanos ? heard - latencyNanos : 0, sampleTime: sampleTime)
         }
         guard created == noErr, let procID else { throw MicrophoneError.startFailed(created) }
         let started = AudioDeviceStart(device, procID)
@@ -72,7 +74,7 @@ public final class MacMicrophone: CalibrationMicrophone, @unchecked Sendable {
             AudioDeviceDestroyIOProcID(device, procID)
             throw MicrophoneError.startFailed(started)
         }
-        running.withLockUnchecked { $0 = Running(device: device, procID: procID, ring: ring) }
+        running.withLockUnchecked { $0 = Running(device: device, procID: procID, ring: ring, inputLatencyNanos: Double(latencyNanos)) }
     }
 
     public func stop() async { stopNow() }
@@ -86,8 +88,12 @@ public final class MacMicrophone: CalibrationMicrophone, @unchecked Sendable {
     public func listen(for signal: CalibrationSignal, fromHostNanos: UInt64, seconds: Double) async -> HeardSweep? {
         guard let ring = running.withLockUnchecked({ $0?.ring }) else { return nil }
         // The correlation is a few tens of milliseconds of arithmetic: off the caller's actor.
+        guard let latency = running.withLockUnchecked({ $0?.inputLatencyNanos }) else { return nil }
         return await Task.detached(priority: .userInitiated) {
-            ring.heard(signal, fromHostNanos: fromHostNanos, seconds: seconds)
+            var heard = ring.heard(signal, fromHostNanos: fromHostNanos, seconds: seconds)
+            heard?.inputLatencyNanos = latency
+            if let heard { CalibrationLog.sweep(heard, source: "Mac") }
+            return heard
         }.value
     }
 

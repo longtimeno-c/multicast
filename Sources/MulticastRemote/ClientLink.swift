@@ -230,6 +230,7 @@ final class RemoteSession: @unchecked Sendable {
         do {
             while true {
                 let raw = try await link.receiveFrame(limit: RemoteProtocol.maxHubFrame)
+                let arrived = HostClock.nowNanos()
                 inner.withLock { $0.lastHeard = Date() }
                 switch try SessionPayload.decode(raw) {
                 case .artwork(let id, let data):
@@ -255,9 +256,8 @@ final class RemoteSession: @unchecked Sendable {
                     case .speakerAccepted(let id, let port, let salt, let speakerID):
                         resolve(id, .speaker(port: port, salt: salt, speakerID: speakerID))
                     case .microphoneRequest(let id, let request):
-                        let received = HostClock.nowNanos()
                         Task {
-                            let answer = await self.callbacks.microphone(request, received)
+                            let answer = await self.callbacks.microphone(request, arrived)
                             try? await self.send(.microphoneAnswer(id: id, answer: answer))
                         }
                     }

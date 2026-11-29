@@ -645,7 +645,7 @@ final class HubSession: @unchecked Sendable {
         var levelFramesSent = 0
         var pingCounter: UInt64 = 0
         /// Questions to this remote's microphone that are waiting for their answer.
-        var microphoneQuestions: [UInt64: CheckedContinuation<MicrophoneAnswer?, Never>] = [:]
+        var microphoneQuestions: [UInt64: CheckedContinuation<TimedAnswer?, Never>] = [:]
         var microphoneCounter: UInt64 = 0
     }
 
@@ -715,6 +715,10 @@ final class HubSession: @unchecked Sendable {
             }
             let microphone = RemoteMicrophone(ask: { [weak self] request, timeout in
                 await self?.askMicrophone(request, timeout: timeout)
+            }, exchange: { [weak self] timeout in
+                guard let timed = await self?.askMicrophoneTimed(.clock, timeout: timeout),
+                      case .clock(let received, let answered) = timed.answer else { return nil }
+                return ClockRelation.Exchange(t1: timed.sentNanos, t2: received, t3: answered, t4: timed.receivedNanos)
             })
             try await host.tune(speakerID.rawValue, microphone, "phone:\(info.remoteID)", String(info.remoteName.prefix(RemoteInputPolicy.maxTextLength)))
         } catch let e as HubCommandError {
@@ -728,13 +732,27 @@ final class HubSession: @unchecked Sendable {
     /// Asks the remote's microphone something and waits for its answer; nil when none comes in
     /// `timeout` seconds or the session ends.
     func askMicrophone(_ request: MicrophoneRequest, timeout: TimeInterval) async -> MicrophoneAnswer? {
+        await askMicrophoneTimed(request, timeout: timeout)?.answer
+    }
+
+    /// An answer, with this machine's clock as the question was handed to the socket and as
+    /// the frame holding the answer came off it (for clock exchanges: what lies between the
+    /// two is the network and the remote, not this process's queues).
+    struct TimedAnswer: Sendable {
+        var answer: MicrophoneAnswer
+        var sentNanos: UInt64
+        var receivedNanos: UInt64
+    }
+
+    func askMicrophoneTimed(_ request: MicrophoneRequest, timeout: TimeInterval) async -> TimedAnswer? {
         let id: UInt64? = inner.withLock { s in
             guard s.closeReason == nil else { return nil }
             s.microphoneCounter += 1
             return s.microphoneCounter
         }
         guard let id else { return nil }
-        return await withCheckedContinuation { (c: CheckedContinuation<MicrophoneAnswer?, Never>) in
+        let sent = Locked<UInt64>(0)
+        let timed = await withCheckedContinuation { (c: CheckedContinuation<TimedAnswer?, Never>) in
             let live = inner.withLock { s -> Bool in
                 guard s.closeReason == nil else { return false }
                 s.microphoneQuestions[id] = c
@@ -745,17 +763,28 @@ final class HubSession: @unchecked Sendable {
                 return
             }
             Task { [weak self] in
-                do { try await self?.send(.microphoneRequest(id: id, request: request)) } catch { self?.microphoneAnswered(id, nil) }
+                guard let self else { return }
+                do {
+                    let payload = try SessionPayload.json(try WireJSON.encode(HubMessage.microphoneRequest(id: id, request: request))).encoded()
+                    sent.withLock { $0 = HostClock.nowNanos() }
+                    try await self.link.send(payload)
+                } catch {
+                    self.microphoneAnswered(id, nil)
+                }
             }
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1e9))
                 self?.microphoneAnswered(id, nil)
             }
         }
+        guard var timed else { return nil }
+        timed.sentNanos = sent.value
+        return timed
     }
 
-    private func microphoneAnswered(_ id: UInt64, _ answer: MicrophoneAnswer?) {
-        inner.withLock { $0.microphoneQuestions.removeValue(forKey: id) }?.resume(returning: answer)
+    private func microphoneAnswered(_ id: UInt64, _ answer: MicrophoneAnswer?, at arrived: UInt64 = 0) {
+        let timed = answer.map { TimedAnswer(answer: $0, sentNanos: 0, receivedNanos: arrived) }
+        inner.withLock { $0.microphoneQuestions.removeValue(forKey: id) }?.resume(returning: timed)
     }
 
     private func spawn(_ body: @escaping @Sendable () async -> Void) {
@@ -780,6 +809,7 @@ final class HubSession: @unchecked Sendable {
         do {
             while true {
                 let raw = try await link.receiveFrame(limit: RemoteProtocol.maxRemoteFrame)
+                let arrived = HostClock.nowNanos()
                 inner.withLock { $0.lastHeard = Date() }
                 guard case .json(let body) = try SessionPayload.decode(raw) else {
                     throw RemoteLinkError.malformed("binary payload from a remote")
@@ -808,7 +838,7 @@ final class HubSession: @unchecked Sendable {
                 case .tuneSpeaker(let id, let speakerID):
                     spawn { [self] in await tuneRequested(id, speakerID) }
                 case .microphoneAnswer(let id, let answer):
-                    microphoneAnswered(id, answer)
+                    microphoneAnswered(id, answer, at: arrived)
                 }
             }
         } catch {

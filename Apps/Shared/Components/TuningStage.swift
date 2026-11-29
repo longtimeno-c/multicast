@@ -411,26 +411,29 @@ private struct TuningReadout: View {
         let name = speaker?.name ?? "This speaker"
         switch entry.outcome {
         case .waiting:
-            return .listening(title: "Waiting", detail: "Its turn comes next", heard: 0, needed: 3)
+            return .listening(title: "Waiting", detail: "Its turn comes next", heard: 0, needed: status.needed)
         case .measuring:
             let heard = entry.sweeps.filter { $0.latenessMs != nil }.count
             guard entry.sweepsBeganAt != nil else {
-                return .listening(title: "Getting ready\u{2026}", detail: "Connecting to \(name)", heard: 0, needed: 3)
+                return .listening(title: "Getting ready\u{2026}", detail: "Connecting to \(name)", heard: 0, needed: status.needed)
             }
             let total = status.sweepsPerSpeaker
-            return .listening(title: "Listening\u{2026}", detail: "Sweep \(min(total, entry.sweeps.count + 1)) of \(total)", heard: heard, needed: 3)
+            return .listening(title: "Listening\u{2026}", detail: "Sweep \(min(total, entry.sweeps.count + 1)) of \(total)", heard: heard, needed: status.needed)
         case .aligned(let lagMs, let trimMs, let reachedLimit, let isReference):
+            // "Measured to within ±0.4 ms.", ahead of the rest of the note.
+            let spread = entry.spreadNote(microphone: status.microphone).map { $0 + " " } ?? ""
             if isReference {
                 return .aligned(title: "Measured", lagMs: nil, previous: entry.previousTrimMs, trim: trimMs,
-                                note: "\(name) is what the others line up to. Tune another speaker and it falls into step with this one.")
+                                note: "\(spread)\(name) is what the others line up to. Tune another speaker and it falls into step with this one.")
             }
             let lag = Int(lagMs.rounded())
             let was = lag == 0 ? "It was already in step." : (lag > 0 ? "It was playing \(lag) ms late." : "It was playing \(-lag) ms early.")
             if reachedLimit {
                 return .aligned(title: "As close as it goes", lagMs: lagMs, previous: entry.previousTrimMs, trim: trimMs,
-                                note: "\(was) That is more than the trim can take up, so it is set as far as it goes.")
+                                note: "\(was) \(spread)That is more than the trim can take up, so it is set as far as it goes.")
             }
-            return .aligned(title: "In sync", lagMs: lagMs, previous: entry.previousTrimMs, trim: trimMs, note: "\(was) Saved on the Mac for this speaker.")
+            return .aligned(title: "In sync", lagMs: lagMs, previous: entry.previousTrimMs, trim: trimMs,
+                            note: "\(was) \(spread)Saved on the Mac for this speaker.")
         case .notHeard, .unclear, .skipped:
             return .failed(title: entry.outcome.caption, detail: entry.outcome.nextStep(microphone: status.microphone) ?? "")
         }
