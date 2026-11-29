@@ -25,11 +25,14 @@ import os
 /// How a calibration measures. The defaults are what the app uses; tests shorten them.
 public struct CalibrationSettings: Sendable {
     public var signal = CalibrationSignal()
-    /// Sweeps listened to per speaker, and how many of them must agree.
-    public var sweepsPerSpeaker = 5
-    public var minimumAgreeing = 3
-    /// How close to their median sweeps must lie to count as agreeing.
-    public var toleranceSeconds = 0.002
+    /// Sweeps listened to per speaker, and how many of them must agree. Seven, so that the
+    /// median rests on enough sweeps for a hand-held phone, and one or two stray sweeps (a
+    /// voice, a door) still leave four that agree.
+    public var sweepsPerSpeaker = 7
+    public var minimumAgreeing = 4
+    /// The farthest from their median sweeps may lie and still count as agreeing
+    /// (`DelayMeasurement.combine` usually draws the line much closer).
+    public var toleranceSeconds = 0.0015
     /// Wait after switching speakers before a sweep counts (mutes take a moment to land).
     public var settleSeconds = 1.0
     /// A sweep is looked for from this long before it is due…
@@ -97,7 +100,7 @@ extension LocalHub {
         calibrationStatus = SyncCalibrationStatus(
             isRunning: true, microphone: shownAs,
             speakers: ids.map { .init(id: SpeakerID($0), previousTrimMs: calibrationTarget($0).trimMs) },
-            sweepPeriod: settings.signal.periodSeconds, sweepsPerSpeaker: settings.sweepsPerSpeaker,
+            sweepPeriod: settings.signal.periodSeconds, sweepsPerSpeaker: settings.sweepsPerSpeaker, sweepsNeeded: settings.minimumAgreeing,
             earliestMs: settings.earliestSeconds * 1000, latestMs: settings.latestSeconds * 1000)
         publish()
         let task = Task { [weak self] in
@@ -193,11 +196,18 @@ extension LocalHub {
                     continue
                 }
                 try await Task.sleep(nanoseconds: UInt64(settings.settleSeconds * 1e9))
-                let reading = try await measure(id, microphone: microphone, timeline: timeline, settings: settings)
+                let (reading, clockScatter) = try await measure(id, microphone: microphone, timeline: timeline, settings: settings)
                 calibrationReadings[id] = reading
                 switch reading {
                 case .measured(let seconds, let spread):
-                    MulticastTiming.log.debug("hub.calibration heard \(seconds * 1000, format: .fixed(precision: 2))ms after due, spread \(spread * 1000, format: .fixed(precision: 2))ms")
+                    // How far one tuning of this speaker could land from another: the sweeps'
+                    // own spread either side of the middle, and how much the conversion between
+                    // clocks wandered (a phone's; 0 for the Mac's own microphone).
+                    let plusMinus = ((spread / 2) * (spread / 2) + clockScatter * clockScatter).squareRoot() * 1000
+                    if let i = calibrationStatus?.speakers.firstIndex(where: { $0.id.rawValue == id }) {
+                        calibrationStatus?.speakers[i].spreadMs = max(0.1, (plusMinus * 10).rounded(.up) / 10)
+                    }
+                    CalibrationLog.log.info("tuning result: \(seconds * 1000, format: .fixed(precision: 3), privacy: .public) ms after due, sweeps spread \(spread * 1000, format: .fixed(precision: 3), privacy: .public) ms, clock scatter \(clockScatter * 1000, format: .fixed(precision: 3), privacy: .public) ms, shown as ±\(plusMinus, format: .fixed(precision: 2), privacy: .public) ms")
                     // Kept as the lateness with no trim: the trim in effect is taken back out.
                     let plan = recordCalibration(id, latenessMs: seconds * 1000 - Double(speaker.trimMs), microphone: microphoneID)
                     for entry in calibrationStatus?.speakers ?? [] where entry.id.rawValue == id || entry.outcome.isAligned {
@@ -208,8 +218,10 @@ extension LocalHub {
                     }
                     publish()
                 case .notHeard:
+                    CalibrationLog.log.info("tuning result: not heard")
                     setCalibrationOutcome(id, .notHeard)
                 case .inconsistent:
+                    CalibrationLog.log.info("tuning result: sweeps disagree")
                     setCalibrationOutcome(id, .unclear)
                 }
             }
@@ -286,7 +298,7 @@ extension LocalHub {
 
     /// Listens to the next few sweeps on the one speaker that is unmuted.
     private func measure(_ id: String, microphone: any CalibrationMicrophone, timeline: StreamTimeline,
-                         settings: CalibrationSettings) async throws -> DelayMeasurement {
+                         settings: CalibrationSettings) async throws -> (DelayMeasurement, clockScatterSeconds: Double) {
         let signal = settings.signal
         let earliest = UInt64(settings.earliestSeconds * 1e9)
         let window = settings.earliestSeconds + settings.latestSeconds + signal.sweepSeconds
@@ -307,6 +319,7 @@ extension LocalHub {
         }
 
         var delays: [Double?] = []
+        var scatter: [Double] = []
         while delays.count < settings.sweepsPerSpeaker {
             let heardCount = delays.compactMap { $0 }.count
             // Not enough sweeps left to reach agreement: don't keep the room waiting.
@@ -322,6 +335,8 @@ extension LocalHub {
             try Task.checkCancellation()
             let delay = heard?.arrivalHostNanos.map { (Double($0) - Double(dueNanos)) / 1e9 }
             delays.append(delay)
+            if let c = heard?.clockScatterNanos { scatter.append(c / 1e9) }
+            CalibrationLog.log.info("sweep \(delays.count, privacy: .public): \(delay.map { String(format: "%.3f ms after due", $0 * 1000) } ?? "not heard", privacy: .public), strength \(heard?.strength ?? 0, format: .fixed(precision: 1), privacy: .public)")
             if let i = calibrationStatus?.speakers.firstIndex(where: { $0.id.rawValue == id }) {
                 calibrationStatus?.speakers[i].sweeps.append(SyncCalibrationStatus.Sweep(
                     latenessMs: delay.map { ($0 * 10_000).rounded() / 10 }, strength: ((heard?.strength ?? 0) * 10).rounded() / 10,
@@ -330,7 +345,9 @@ extension LocalHub {
             }
             sweep += 1
         }
-        return DelayMeasurement.combine(delays, minimumAgreeing: settings.minimumAgreeing, toleranceSeconds: settings.toleranceSeconds)
+        let reading = DelayMeasurement.combine(delays, minimumAgreeing: settings.minimumAgreeing, toleranceSeconds: settings.toleranceSeconds)
+        let sortedScatter = scatter.sorted()
+        return (reading, sortedScatter.isEmpty ? 0 : sortedScatter[sortedScatter.count / 2])
     }
 }
 

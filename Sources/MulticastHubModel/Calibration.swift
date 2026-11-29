@@ -33,18 +33,22 @@ public struct SyncCalibrationStatus: Equatable, Hashable, Sendable, Codable {
     public var sweepPeriod: TimeInterval
     /// Sweeps listened to per speaker.
     public var sweepsPerSpeaker: Int
+    /// How many of them must agree. nil from a hub that predates it (which needed 3).
+    public var sweepsNeeded: Int?
     /// Each sweep is looked for from `earliestMs` before the moment it is due to `latestMs` after.
     public var earliestMs: Double
     public var latestMs: Double
 
     public init(isRunning: Bool, microphone: Microphone = .hub, speakers: [Speaker] = [], problem: String? = nil,
-                sweepPeriod: TimeInterval = 1, sweepsPerSpeaker: Int = 5, earliestMs: Double = 150, latestMs: Double = 600) {
+                sweepPeriod: TimeInterval = 1, sweepsPerSpeaker: Int = 5, sweepsNeeded: Int? = nil, earliestMs: Double = 150,
+                latestMs: Double = 600) {
         self.isRunning = isRunning
         self.microphone = microphone
         self.speakers = speakers
         self.problem = problem
         self.sweepPeriod = sweepPeriod
         self.sweepsPerSpeaker = sweepsPerSpeaker
+        self.sweepsNeeded = sweepsNeeded
         self.earliestMs = earliestMs
         self.latestMs = latestMs
     }
@@ -59,14 +63,19 @@ public struct SyncCalibrationStatus: Equatable, Hashable, Sendable, Codable {
         public var sweepsBeganAt: Date?
         /// What the microphone made of each sweep so far, in order.
         public var sweeps: [Sweep]
+        /// Once aligned: how far, in milliseconds either way, tuning it again could land from
+        /// this result (the agreeing sweeps' spread, and for a phone how much its clock wandered).
+        /// nil from a hub that predates it.
+        public var spreadMs: Double?
 
         public init(id: SpeakerID, outcome: Outcome = .waiting, previousTrimMs: Int = 0, sweepsBeganAt: Date? = nil,
-                    sweeps: [Sweep] = []) {
+                    sweeps: [Sweep] = [], spreadMs: Double? = nil) {
             self.id = id
             self.outcome = outcome
             self.previousTrimMs = previousTrimMs
             self.sweepsBeganAt = sweepsBeganAt
             self.sweeps = sweeps
+            self.spreadMs = spreadMs
         }
     }
 
@@ -122,6 +131,9 @@ public struct SyncCalibrationStatus: Equatable, Hashable, Sendable, Codable {
 
     public func speaker(_ id: SpeakerID) -> Speaker? { speakers.first { $0.id == id } }
 
+    /// How many sweeps must agree, for drawing it.
+    public var needed: Int { sweepsNeeded ?? 3 }
+
     /// The speaker whose turn it is, or the last one when finished.
     public var current: Speaker? {
         speakers.first { $0.outcome == .measuring } ?? speakers.last { $0.outcome.isFinished } ?? speakers.first
@@ -170,6 +182,20 @@ extension SyncCalibrationStatus.Outcome {
         case .skipped: return "The speaker didn\u{2019}t connect. Check it\u{2019}s on, then try again."
         default: return nil
         }
+    }
+}
+
+extension SyncCalibrationStatus.Speaker {
+    /// "Measured to within ±0.4 ms." Above 2 ms, says that is rough and what helps. nil when
+    /// not aligned or the hub didn't say.
+    public func spreadNote(microphone: SyncCalibrationStatus.Microphone) -> String? {
+        guard outcome.isAligned, let spreadMs else { return nil }
+        let shown = spreadMs < 10 ? String(format: "%.1f", spreadMs) : "\(Int(spreadMs.rounded()))"
+        if spreadMs > 2 {
+            let still = microphone == .hub ? "" : ", holding the iPhone still"
+            return "Readings varied by \u{00B1}\(shown) ms. Tune it again in a quiet moment\(still)."
+        }
+        return "Measured to within \u{00B1}\(shown) ms."
     }
 }
 

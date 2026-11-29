@@ -20,21 +20,37 @@ public struct RemoteMicrophoneHost: Sendable {
 /// answered by the phone (`RemoteHubBackend.setCalibrationMicrophone`). The phone records and
 /// looks for the sweep itself; what comes back is when it arrived, never audio.
 ///
-/// The phone has its own clock. Before listening, and again before every question, the hub
-/// makes NTP-style exchanges with it (`MicrophoneRequest.clock`) and keeps the best: the two
-/// clocks are then known to within about half the link's round trip, typically well under a
-/// millisecond on a home network. That error is in every sweep of one tuning alike.
+/// The phone has its own clock. When listening starts, and again right before every question
+/// about a sweep, the hub makes a burst of NTP-style exchanges with it (`MicrophoneRequest.clock`)
+/// and keeps the quickest of each burst (`ClockRelation`): the first exchange of a burst wakes
+/// the phone's Wi-Fi radio, the rest find it awake. Through all the bursts of one tuning a line
+/// is fitted (the two crystals drift apart by tens of microseconds a second), and each sweep is
+/// converted with that line read at the moment of the sweep. The exchanges are timed where the
+/// question leaves and the answer arrives at the hub's socket (`exchange`), not where the
+/// calibration's code happens to await them, so how busy the hub is doesn't count as network.
 final class RemoteMicrophone: CalibrationMicrophone, @unchecked Sendable {
     typealias Ask = @Sendable (_ request: MicrophoneRequest, _ timeout: TimeInterval) async -> MicrophoneAnswer?
+    /// One timed `.clock` exchange: the hub's clock as the question left and as the answer
+    /// arrived, the phone's in the answer.
+    typealias Exchange = @Sendable (_ timeout: TimeInterval) async -> ClockRelation.Exchange?
 
     private let ask: Ask
+    private let exchange: Exchange
     private let now: @Sendable () -> UInt64
-    /// Phone clock minus hub clock, estimated.
-    private let clock = Locked(ClockEstimator())
+    private let relation = Locked(ClockRelation())
+    /// Exchanges per burst.
+    let burstSize: Int
 
-    init(ask: @escaping Ask, now: @escaping @Sendable () -> UInt64 = { HostClock.nowNanos() }) {
+    init(ask: @escaping Ask, exchange: Exchange? = nil, burstSize: Int = 12,
+         now: @escaping @Sendable () -> UInt64 = { HostClock.nowNanos() }) {
         self.ask = ask
         self.now = now
+        self.burstSize = max(1, burstSize)
+        self.exchange = exchange ?? { [ask, now] timeout in
+            let sent = now()
+            guard case .clock(let received, let answered)? = await ask(.clock, timeout) else { return nil }
+            return ClockRelation.Exchange(t1: sent, t2: received, t3: answered, t4: now())
+        }
     }
 
     func access(ask shouldAsk: Bool) async -> MicrophoneAccess {
@@ -49,29 +65,44 @@ final class RemoteMicrophone: CalibrationMicrophone, @unchecked Sendable {
     func start() async throws {
         guard case .started(let error)? = await ask(.start, 8) else { throw Unreachable() }
         if let error { throw Refused(message: error) }
-        clock.withLock { $0.reset() }
-        for _ in 0..<8 { await exchangeClocks() }
-        guard clock.value.sampleCount > 0 else { throw Unreachable() }
+        relation.withLock { $0.reset() }
+        guard await burst() != nil else { throw Unreachable() }
     }
 
     func stop() async { _ = await ask(.stop, 2) }
 
-    private func exchangeClocks() async {
-        let sent = now()
-        guard case .clock(let received, let answered)? = await ask(.clock, 2) else { return }
-        let back = now()
-        clock.withLock { _ = $0.add(t1: sent, t2: received, t3: answered, t4: back) }
+    /// A burst of exchanges back to back, kept as one point of the clock relation.
+    @discardableResult
+    private func burst() async -> ClockRelation.Burst? {
+        var exchanges: [ClockRelation.Exchange] = []
+        for _ in 0..<burstSize {
+            guard let e = await exchange(1) else { continue }
+            exchanges.append(e)
+        }
+        let b = relation.withLock { $0.add(burst: exchanges) }
+        if let b {
+            CalibrationLog.log.info("clock burst: \(b.count, privacy: .public)/\(self.burstSize, privacy: .public) exchanges, best round trip \(Double(b.best.delay) / 1e6, format: .fixed(precision: 3), privacy: .public) ms, median \(Double(b.medianDelay) / 1e6, format: .fixed(precision: 3), privacy: .public) ms")
+        } else {
+            CalibrationLog.log.info("clock burst: no exchange answered")
+        }
+        return b
     }
 
-    /// Phone clock minus hub clock at hub time `hubNanos`.
-    var offsetNanos: Int64? { clock.value.offsetNanos(at: now()) }
+    /// The clock relation at hub time `hubNanos`.
+    func estimate(at hubNanos: UInt64) -> ClockRelation.Estimate? { relation.value.estimate(at: hubNanos) }
 
     func listen(for signal: CalibrationSignal, fromHostNanos: UInt64, seconds: Double) async -> HeardSweep? {
-        await exchangeClocks()
-        guard let offset = offsetNanos else { return nil }
+        await burst()
+        let middle = fromHostNanos + UInt64(max(0, seconds) * 5e8)
+        guard let clock = estimate(at: middle) else { return nil }
+        let offset = clock.offsetNanos
         let fromPhone = UInt64(bitPattern: Int64(bitPattern: fromHostNanos) &+ offset)
         guard case .heard(var heard?)? = await ask(.listen(signal: signal, fromNanos: fromPhone, seconds: seconds), 5) else { return nil }
         heard.arrivalHostNanos = heard.arrivalHostNanos.map { UInt64(bitPattern: Int64(bitPattern: $0) &- offset) }
+        heard.clockScatterNanos = clock.scatterNanos
+        heard.clockUncertaintyNanos = clock.uncertaintyNanos
+        CalibrationLog.log.info("phone clock: \(clock.bursts, privacy: .public) bursts, drift \(clock.driftPPM, format: .fixed(precision: 2), privacy: .public) ppm, scatter \(clock.scatterNanos / 1e6, format: .fixed(precision: 3), privacy: .public) ms, bound \(clock.uncertaintyNanos / 1e6, format: .fixed(precision: 3), privacy: .public) ms")
+        CalibrationLog.sweep(heard, source: "phone")
         return heard
     }
 }

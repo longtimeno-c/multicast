@@ -13,7 +13,7 @@ enum MockTuning {
         case inSync
         /// The first speaker tuned: nothing to line up with yet.
         case reference
-        /// Five sweeps, none found.
+        /// Three sweeps, none found (too few left to agree).
         case notHeard
         /// Found, but in different places.
         case tooNoisy
@@ -58,9 +58,9 @@ enum MockTuning {
     static func status(_ moment: Moment, speaker: SpeakerID, previousTrimMs: Int = 0,
                        microphone: SyncCalibrationStatus.Microphone = .phone(name: "Sample iPhone"),
                        began: Date = Date().addingTimeInterval(-2.45)) -> SyncCalibrationStatus {
-        let heard = (0..<5).map { sweep(196 + Double($0 % 2) * 0.3, seed: $0) }
+        let heard = (0..<7).map { sweep(196 + Double($0 % 2) * 0.3, seed: $0) }
         var entry = SyncCalibrationStatus.Speaker(id: speaker, previousTrimMs: previousTrimMs, sweepsBeganAt: began)
-        var status = SyncCalibrationStatus(isRunning: false, microphone: microphone)
+        var status = SyncCalibrationStatus(isRunning: false, microphone: microphone, sweepsPerSpeaker: 7, sweepsNeeded: 4)
         switch moment {
         case .starting:
             entry.outcome = .measuring
@@ -73,15 +73,18 @@ enum MockTuning {
         case .inSync:
             entry.outcome = .aligned(lagMs: 172, trimMs: previousTrimMs - 172, reachedLimit: false, isReference: false)
             entry.sweeps = heard
+            entry.spreadMs = 0.4
         case .reference:
             entry.outcome = .aligned(lagMs: 0, trimMs: previousTrimMs, reachedLimit: false, isReference: true)
-            entry.sweeps = (0..<5).map { sweep(24 + Double($0 % 2) * 0.2, seed: $0) }
+            entry.sweeps = (0..<7).map { sweep(24 + Double($0 % 2) * 0.2, seed: $0) }
+            entry.spreadMs = 0.3
         case .notHeard:
             entry.outcome = .notHeard
-            entry.sweeps = (0..<3).map { sweep(nil, seed: $0 + 20) }
+            entry.sweeps = (0..<4).map { sweep(nil, seed: $0 + 20) }
         case .tooNoisy:
             entry.outcome = .unclear
-            entry.sweeps = [sweep(88, seed: 1), sweep(nil, seed: 2, loud: true), sweep(402, seed: 3), sweep(215, seed: 4), sweep(nil, seed: 5, loud: true)]
+            entry.sweeps = [sweep(88, seed: 1), sweep(nil, seed: 2, loud: true), sweep(402, seed: 3), sweep(215, seed: 4), sweep(nil, seed: 5, loud: true),
+                            sweep(140, seed: 6), sweep(nil, seed: 7, loud: true)]
         case .refused:
             entry.outcome = .skipped
             entry.sweepsBeganAt = nil

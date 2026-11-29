@@ -5,7 +5,10 @@ import MulticastCalibration
 
 /// This iPhone's microphone, lent to the Mac while it tunes a speaker's sync: an input tap into
 /// a `RecordingRing`, each buffer stamped with the host time iOS gives for its first sample,
-/// less the input latency the audio session reports.
+/// less the input latency the audio session reports, and placed by its sample time (so a
+/// buffer iOS skipped leaves silence rather than shifting what follows). The ring reads time
+/// off a line fitted through all the stamps, so how much a single tap buffer's stamp wanders
+/// doesn't matter; how much they wander is sent back with every answer for the Mac's log.
 ///
 /// The Mac never gets audio. It asks "did you hear the sweep between these two moments?" and
 /// the answer is worked out here (`RecordingRing.heard`): when it arrived and how clearly.
@@ -22,6 +25,7 @@ final class PhoneMicrophone: CalibrationMicrophone, @unchecked Sendable {
         var engine: AVAudioEngine
         var ring: RecordingRing
         var previous: (category: AVAudioSession.Category, mode: AVAudioSession.Mode, options: AVAudioSession.CategoryOptions)
+        var inputLatencyNanos: Double
     }
 
     private let lock = NSLock()
@@ -75,13 +79,21 @@ final class PhoneMicrophone: CalibrationMicrophone, @unchecked Sendable {
             guard format.sampleRate >= 8000, format.channelCount > 0 else { throw Unavailable() }
             let ring = RecordingRing(sampleRate: format.sampleRate, seconds: 6)
             let latency = UInt64(max(0, session.inputLatency) * 1e9)
+            _ = HostClock.nanos(fromHostTicks: 1) // the timebase, off the audio thread
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, when in
                 guard when.isHostTimeValid, let channels = buffer.floatChannelData else { return }
                 let heard = HostClock.nanos(fromHostTicks: when.hostTime)
-                ring.append(channels[0], frames: Int(buffer.frameLength), hostNanos: heard > latency ? heard - latency : 0)
+                ring.append(channels[0], frames: Int(buffer.frameLength), hostNanos: heard > latency ? heard - latency : 0,
+                            sampleTime: when.isSampleTimeValid ? Double(when.sampleTime) : nil)
             }
             try engine.start()
-            lock.withLock { running = Running(engine: engine, ring: ring, previous: previous) }
+            CalibrationLog.log.info("""
+                phone microphone: \(format.sampleRate, format: .fixed(precision: 0), privacy: .public) Hz, \(format.channelCount, privacy: .public) channel(s), \
+                input latency \(session.inputLatency * 1000, format: .fixed(precision: 3), privacy: .public) ms, \
+                IO buffer \(session.ioBufferDuration * 1000, format: .fixed(precision: 3), privacy: .public) ms, \
+                hardware rate \(session.sampleRate, format: .fixed(precision: 0), privacy: .public) Hz
+                """)
+            lock.withLock { running = Running(engine: engine, ring: ring, previous: previous, inputLatencyNanos: Double(latency)) }
             startWatchdog()
         } catch {
             try? session.setCategory(previous.0, mode: previous.1, options: previous.2)
@@ -104,9 +116,12 @@ final class PhoneMicrophone: CalibrationMicrophone, @unchecked Sendable {
 
     func listen(for signal: CalibrationSignal, fromHostNanos: UInt64, seconds: Double) async -> HeardSweep? {
         touch()
-        guard let ring = lock.withLock({ running?.ring }) else { return nil }
+        guard let (ring, latency) = lock.withLock({ running.map { ($0.ring, $0.inputLatencyNanos) } }) else { return nil }
         return await Task.detached(priority: .userInitiated) {
-            ring.heard(signal, fromHostNanos: fromHostNanos, seconds: seconds)
+            var heard = ring.heard(signal, fromHostNanos: fromHostNanos, seconds: seconds)
+            heard?.inputLatencyNanos = latency
+            if let heard { CalibrationLog.sweep(heard, source: "phone (on the phone)") }
+            return heard
         }.value
     }
 

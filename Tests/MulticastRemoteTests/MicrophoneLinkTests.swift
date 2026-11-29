@@ -159,6 +159,38 @@ final class RecordingMicrophoneHost: @unchecked Sendable {
         #expect(RemoteProtocol.currentVersion == 6 && RemoteProtocol.calibrationVersion == 6)
     }
 
+    @Test func clockBurstsOverTheLinkPinTheClockToWellUnderAMillisecond() async throws {
+        let host = RecordingMicrophoneHost(), phone = ScriptedMicrophone()
+        let (server, remote) = try await connect(host, phone: phone)
+        defer { Task { await remote.stop(); await server.stop() } }
+        try await remote.tuneSpeaker("a")
+        let microphone = try #require(host.microphone.value as? RemoteMicrophone)
+        try await microphone.start()
+        // Same machine, same clock: the offset is zero, and the bursts know it closely.
+        let clock = try #require(microphone.estimate(at: HostClock.nowNanos()))
+        #expect(abs(Double(clock.offsetNanos)) < 1e6, "offset \(Double(clock.offsetNanos) / 1e6) ms")
+        #expect(clock.uncertaintyNanos < 2e6 && clock.bursts == 1)
+        let heard = try #require(await microphone.listen(for: CalibrationSignal(), fromHostNanos: HostClock.nowNanos(), seconds: 1))
+        #expect(heard.clockScatterNanos != nil && heard.clockUncertaintyNanos != nil)
+        await microphone.stop()
+    }
+
+    @Test func whatAPhoneSaysAboutHowItHeardIsOptionalBothWays() throws {
+        // A phone from before sends none of it.
+        let old = #"{"arrivalHostNanos":5,"strength":9.5,"trace":[1,2],"level":0.25}"#
+        let decoded = try WireJSON.decode(HeardSweep.self, Data(old.utf8))
+        #expect(decoded == HeardSweep(arrivalHostNanos: 5, strength: 9.5, trace: [1, 2], level: 0.25))
+        // A new phone's extra numbers ride along; what the hub works out itself never goes on the wire.
+        var new = HeardSweep(arrivalHostNanos: 5, strength: 9.5, trace: [1, 2], level: 0.25, peak: 0.5, sampleRate: 48_000,
+                             stampJitterNanos: 1500, bufferFrames: 4800, gapFrames: 0, inputLatencyNanos: 2_000_000)
+        new.clockScatterNanos = 7
+        let json = String(decoding: try WireJSON.encode(new), as: UTF8.self)
+        #expect(json.contains(#""bufferFrames":4800"#) && !json.contains("clock"))
+        var expected = new
+        expected.clockScatterNanos = nil
+        #expect(try WireJSON.decode(HeardSweep.self, WireJSON.encode(new)) == expected)
+    }
+
     @Test func thePhoneBoundsWhatItWillListenFor() async {
         let phone = ScriptedMicrophone()
         let responder = MicrophoneResponder(microphone: phone)

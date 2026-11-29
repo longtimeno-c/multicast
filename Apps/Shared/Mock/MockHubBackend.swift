@@ -279,7 +279,7 @@ actor MockHubBackend: HubBackend {
         update { state in
             state.calibration = SyncCalibrationStatus(isRunning: true, microphone: microphone, speakers: ids.map { id in
                 .init(id: id, previousTrimMs: state.speaker(id)?.syncTrimMs ?? 0)
-            })
+            }, sweepsPerSpeaker: 7, sweepsNeeded: 4)
         }
         tuning = Task { [weak self] in
             for id in ids {
@@ -315,7 +315,7 @@ actor MockHubBackend: HubBackend {
         let lateness = natural + Double(speaker.syncTrimMs)
         let began = Date().addingTimeInterval(0.4)
         setTuning(id) { $0.sweepsBeganAt = began }
-        for n in 0..<(isHeard ? 5 : 3) {
+        for n in 0..<(isHeard ? 7 : 4) {
             let due = began.addingTimeInterval(Double(n) + 1.0)
             try? await Task.sleep(for: .seconds(max(0, due.timeIntervalSinceNow)))
             guard !Task.isCancelled else { return false }
@@ -337,7 +337,10 @@ actor MockHubBackend: HubBackend {
             }
             let outcome = SyncCalibrationStatus.Outcome.aligned(lagMs: late - reference.value, trimMs: trim, reachedLimit: false,
                                                                 isReference: other == reference.key)
-            setTuning(other) { if other == id || $0.outcome.isAligned { $0.outcome = outcome } }
+            setTuning(other) {
+                if other == id || $0.outcome.isAligned { $0.outcome = outcome }
+                if other == id { $0.spreadMs = 0.2 }
+            }
         }
         return true
     }
